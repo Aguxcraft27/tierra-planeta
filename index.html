@@ -397,44 +397,48 @@
     });
 
     /* ════════════════════════════════════════════════════
-       5. VIDEO CONTROLADO POR SCROLL — Canvas Renderer
+       5. VIDEO CONTROLADO POR SCROLL
 
-       Problema anterior: setear video.currentTime en cada
-       callback de GSAP genera seeks consecutivos que el
-       browser encola → resultado: traba visible.
-
-       Solución: canvas + rAF con lerp manual
-         · El video queda oculto (solo fuente de frames)
-         · Un loop rAF interpola lerpedTime → targetTime
-         · Solo se hace seek() cuando la diferencia supera
-           un threshold mínimo (1 frame ≈ 33ms)
-         · ctx.drawImage() dibuja el frame disponible
-           en cada animationFrame → visual siempre fluido
-
-       Para ajustar la suavidad: cambiá CONFIG.video.lerp
-       Para ajustar la velocidad: cambiá height de #video-scroll
+       Técnica: seeked-event debounce
+         · Nunca seteamos currentTime dos veces seguidas
+         · Guardamos el "pending time" y lo aplicamos
+           cuando el browser termina el seek anterior
+         · Resultado: seeks siempre separados, sin cola
+         · El video element es visible directamente
+           (sin canvas — más simple y compatible)
     ════════════════════════════════════════════════════ */
     const videoEl  = document.getElementById('earth-video');
-    const canvasEl = document.getElementById('vs-canvas');
     const fillEl   = document.getElementById('vs-fill');
     const pctEl    = document.getElementById('vs-pct');
     const chapters = document.querySelectorAll('.vs-chapter');
 
-    // El canvas ES el render principal — el video queda oculto
-    canvasEl.style.display = 'block';
-    videoEl.style.display  = 'none';
+    // Video visible directamente
+    videoEl.style.display = 'block';
 
-    const ctx = canvasEl.getContext('2d');
+    let isSeeking   = false;
+    let pendingTime = null;   // último tiempo pedido mientras estaba seeking
+    let videoReady  = false;
+    let videoInited = false;
 
-    // Variables de estado del video lerp
-    let targetTime = 0;  // tiempo al que el scroll apunta
-    let lerpedTime = 0;  // tiempo interpolado actual
-    const SEEK_THRESHOLD = 1 / 30; // solo seekear si diff > 1 frame (33ms)
-
-    function resizeCanvas() {
-      canvasEl.width  = canvasEl.clientWidth;
-      canvasEl.height = canvasEl.clientHeight;
+    function seekTo(time) {
+      if (!isSeeking) {
+        isSeeking = true;
+        videoEl.currentTime = time;
+      } else {
+        // Guardar solo el último pedido (descartamos los intermedios)
+        pendingTime = time;
+      }
     }
+
+    // Cuando termina un seek, aplicamos el pendiente si hay uno
+    videoEl.addEventListener('seeked', () => {
+      isSeeking = false;
+      if (pendingTime !== null) {
+        const t   = pendingTime;
+        pendingTime = null;
+        seekTo(t);
+      }
+    });
 
     function updateChapters(progress) {
       chapters.forEach(ch => {
@@ -445,54 +449,41 @@
     }
 
     function initVideoScroll() {
+      if (videoInited) return;
+      videoInited = true;
       videoEl.pause();
-      resizeCanvas();
-      window.addEventListener('resize', resizeCanvas);
 
-      // ScrollTrigger solo trackea el progreso — sin scrub interno.
-      // El lerp del rAF reemplaza al scrub de GSAP con más control.
-      ScrollTrigger.create({
-        trigger: '#video-scroll',
-        start:   'top top',
-        end:     'bottom bottom',
-        onUpdate(self) {
-          if (videoEl.duration) {
-            targetTime = videoEl.duration * self.progress;
-          }
-          const pct = Math.round(self.progress * 100);
-          fillEl.style.width = pct + '%';
-          pctEl.textContent  = pct + '%';
-          updateChapters(self.progress);
-        },
+      // Calcular el progreso del scroll manualmente usando lenis
+      // (más confiable que ScrollTrigger cuando Lenis está activo)
+      const section = document.getElementById('video-scroll');
+
+      lenis.on('scroll', ({ scroll }) => {
+        const top    = section.offsetTop;
+        const height = section.offsetHeight - window.innerHeight;
+        const raw    = (scroll - top) / height;
+        const progress = Math.max(0, Math.min(1, raw));
+
+        // Seekear video
+        if (videoEl.duration) {
+          seekTo(videoEl.duration * progress);
+        }
+
+        // UI
+        const pct = Math.round(progress * 100);
+        fillEl.style.width = pct + '%';
+        pctEl.textContent  = pct + '%';
+        updateChapters(progress);
       });
-
-      // Loop principal: lerp suave + seek con threshold + draw canvas
-      function renderLoop() {
-        // 1. Interpolar hacia el tiempo objetivo
-        lerpedTime += (targetTime - lerpedTime) * CONFIG.video.lerp;
-
-        // 2. Seek solo si la diferencia supera el threshold
-        //    → evita seeks innecesarios que generaban la traba
-        if (Math.abs(lerpedTime - videoEl.currentTime) > SEEK_THRESHOLD) {
-          videoEl.currentTime = lerpedTime;
-        }
-
-        // 3. Dibujar el frame disponible al canvas
-        if (videoEl.readyState >= 2) {
-          ctx.drawImage(videoEl, 0, 0, canvasEl.clientWidth, canvasEl.clientHeight);
-        }
-
-        requestAnimationFrame(renderLoop);
-      }
-
-      requestAnimationFrame(renderLoop);
     }
 
-    if (videoEl.readyState >= 1) {
-      initVideoScroll();
-    } else {
-      videoEl.addEventListener('loadedmetadata', initVideoScroll, { once: true });
-    }
+    // Arrancar con el primer evento que dispare (el más rápido gana)
+    ['loadedmetadata', 'loadeddata', 'canplay'].forEach(evt => {
+      videoEl.addEventListener(evt, initVideoScroll, { once: true });
+    });
+
+    // Fallback: si el video tarda o ya está cargado
+    if (videoEl.readyState >= 1) initVideoScroll();
+    setTimeout(initVideoScroll, 3000); // último recurso tras 3s
 
     /* ════════════════════════════════════════════════════
        6. REVEAL ON SCROLL — Intersection Observer
