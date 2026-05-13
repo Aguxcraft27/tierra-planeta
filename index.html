@@ -338,38 +338,34 @@
 
   <script>
     /* ════════════════════════════════════════════════════
-       CONFIGURACIÓN — modificá estos valores para ajustar
-       la velocidad y sensibilidad de todo el sitio
+       CONFIGURACIÓN GLOBAL
+       Ajustá estos valores para personalizar el comportamiento
     ════════════════════════════════════════════════════ */
     const CONFIG = {
       lenis: {
         duration:        1.2,   // 0.5=rápido · 2.0=muy suave
-        easing:          t => Math.min(1, 1.001 - Math.pow(2, -10 * t)), // expo out
-        wheelMultiplier: 0.9,   // sensibilidad mouse wheel
-        touchMultiplier: 1.8,   // sensibilidad touch / mobile
+        easing:          t => Math.min(1, 1.001 - Math.pow(2, -10 * t)),
+        wheelMultiplier: 0.9,
+        touchMultiplier: 1.8,
         smoothWheel:     true,
         infinite:        false,
       },
       video: {
-        // Suavizado del video: 0=exacto · 1.5=suave (ideal) · 3=muy lento
-        scrub: 1.5,
+        // Suavidad del lerp: 0.04=muy suave · 0.08=normal · 0.18=rápido
+        lerp: 0.08,
       },
     };
 
     /* ════════════════════════════════════════════════════
-       1. LENIS — smooth scroll premium
-       Intercepta todos los eventos de scroll y los renderiza
-       frame a frame con easing, eliminando los saltos bruscos.
+       1. LENIS — SMOOTH SCROLL PREMIUM
     ════════════════════════════════════════════════════ */
     const lenis = new Lenis(CONFIG.lenis);
-
-    // Sincronizar Lenis con GSAP ScrollTrigger
     lenis.on('scroll', ScrollTrigger.update);
     gsap.ticker.add(time => lenis.raf(time * 1000));
     gsap.ticker.lagSmoothing(0);
 
     /* ════════════════════════════════════════════════════
-       2. BARRA DE PROGRESO GLOBAL (top bar)
+       2. BARRA DE PROGRESO GLOBAL
     ════════════════════════════════════════════════════ */
     const pageBar = document.getElementById('page-progress');
     lenis.on('scroll', ({ scroll, limit }) => {
@@ -377,7 +373,7 @@
     });
 
     /* ════════════════════════════════════════════════════
-       3. NAV — se vuelve opaco al bajar de 80px
+       3. NAV
     ════════════════════════════════════════════════════ */
     const mainNav = document.getElementById('main-nav');
     lenis.on('scroll', ({ scroll }) => {
@@ -385,8 +381,7 @@
     });
 
     /* ════════════════════════════════════════════════════
-       4. SMOOTH SCROLL para links del nav
-       Usamos lenis.scrollTo() para que también tenga easing.
+       4. SMOOTH SCROLL PARA LINKS DEL NAV
     ════════════════════════════════════════════════════ */
     document.querySelectorAll('a[href^="#"]').forEach(a => {
       a.addEventListener('click', e => {
@@ -396,70 +391,103 @@
         lenis.scrollTo(target, {
           offset:   -mainNav.offsetHeight,
           duration: 1.4,
-          easing:   t => t < .5 ? 4*t*t*t : 1 - Math.pow(-2*t+2,3)/2,
+          easing:   t => t < .5 ? 4*t*t*t : 1 - Math.pow(-2*t+2, 3)/2,
         });
       });
     });
 
     /* ════════════════════════════════════════════════════
-       5. VIDEO CONTROLADO POR SCROLL
+       5. VIDEO CONTROLADO POR SCROLL — Canvas Renderer
 
-       Arquitectura:
-         · #video-scroll tiene height:300vh (zona de scroll)
-         · .vs-sticky es position:sticky — queda fijo en pantalla
-         · GSAP ScrollTrigger trackea el progreso 0→1
-         · video.currentTime = duration * progress en cada frame
-         · NO se usa .play()/.pause() — control total por scroll
-         · will-change:transform en el video → compositing por GPU
-         · Sin memory leaks: ScrollTrigger hace cleanup automático
+       Problema anterior: setear video.currentTime en cada
+       callback de GSAP genera seeks consecutivos que el
+       browser encola → resultado: traba visible.
 
-       Para personalizar la velocidad:
-         · Cambiá height en #video-scroll (más vh = más lento)
-         · Cambiá CONFIG.video.scrub (más alto = más suave/lento)
+       Solución: canvas + rAF con lerp manual
+         · El video queda oculto (solo fuente de frames)
+         · Un loop rAF interpola lerpedTime → targetTime
+         · Solo se hace seek() cuando la diferencia supera
+           un threshold mínimo (1 frame ≈ 33ms)
+         · ctx.drawImage() dibuja el frame disponible
+           en cada animationFrame → visual siempre fluido
+
+       Para ajustar la suavidad: cambiá CONFIG.video.lerp
+       Para ajustar la velocidad: cambiá height de #video-scroll
     ════════════════════════════════════════════════════ */
     const videoEl  = document.getElementById('earth-video');
+    const canvasEl = document.getElementById('vs-canvas');
     const fillEl   = document.getElementById('vs-fill');
     const pctEl    = document.getElementById('vs-pct');
     const chapters = document.querySelectorAll('.vs-chapter');
 
+    // El canvas ES el render principal — el video queda oculto
+    canvasEl.style.display = 'block';
+    videoEl.style.display  = 'none';
+
+    const ctx = canvasEl.getContext('2d');
+
+    // Variables de estado del video lerp
+    let targetTime = 0;  // tiempo al que el scroll apunta
+    let lerpedTime = 0;  // tiempo interpolado actual
+    const SEEK_THRESHOLD = 1 / 30; // solo seekear si diff > 1 frame (33ms)
+
+    function resizeCanvas() {
+      canvasEl.width  = canvasEl.clientWidth;
+      canvasEl.height = canvasEl.clientHeight;
+    }
+
     function updateChapters(progress) {
       chapters.forEach(ch => {
-        const isActive = progress >= parseFloat(ch.dataset.from)
-                      && progress <  parseFloat(ch.dataset.to);
-        ch.classList.toggle('active', isActive);
+        const active = progress >= parseFloat(ch.dataset.from)
+                    && progress <  parseFloat(ch.dataset.to);
+        ch.classList.toggle('active', active);
       });
     }
 
     function initVideoScroll() {
-      // Pausamos el video — lo controlamos manualmente via currentTime
       videoEl.pause();
+      resizeCanvas();
+      window.addEventListener('resize', resizeCanvas);
 
+      // ScrollTrigger solo trackea el progreso — sin scrub interno.
+      // El lerp del rAF reemplaza al scrub de GSAP con más control.
       ScrollTrigger.create({
         trigger: '#video-scroll',
         start:   'top top',
         end:     'bottom bottom',
-        scrub:   CONFIG.video.scrub,
-
         onUpdate(self) {
-          const p = self.progress; // 0 → 1
-
-          // Setear el frame exacto del video según el scroll
-          if (videoEl.duration && !isNaN(videoEl.duration)) {
-            videoEl.currentTime = videoEl.duration * p;
+          if (videoEl.duration) {
+            targetTime = videoEl.duration * self.progress;
           }
-
-          // Actualizar UI
-          const pct = Math.round(p * 100);
+          const pct = Math.round(self.progress * 100);
           fillEl.style.width = pct + '%';
           pctEl.textContent  = pct + '%';
-
-          // Cambiar capítulos de texto
-          updateChapters(p);
+          updateChapters(self.progress);
         },
       });
+
+      // Loop principal: lerp suave + seek con threshold + draw canvas
+      function renderLoop() {
+        // 1. Interpolar hacia el tiempo objetivo
+        lerpedTime += (targetTime - lerpedTime) * CONFIG.video.lerp;
+
+        // 2. Seek solo si la diferencia supera el threshold
+        //    → evita seeks innecesarios que generaban la traba
+        if (Math.abs(lerpedTime - videoEl.currentTime) > SEEK_THRESHOLD) {
+          videoEl.currentTime = lerpedTime;
+        }
+
+        // 3. Dibujar el frame disponible al canvas
+        if (videoEl.readyState >= 2) {
+          ctx.drawImage(videoEl, 0, 0, canvasEl.clientWidth, canvasEl.clientHeight);
+        }
+
+        requestAnimationFrame(renderLoop);
+      }
+
+      requestAnimationFrame(renderLoop);
     }
 
-    // Inicializar cuando el video tenga metadatos (necesitamos .duration)
     if (videoEl.readyState >= 1) {
       initVideoScroll();
     } else {
@@ -467,120 +495,13 @@
     }
 
     /* ════════════════════════════════════════════════════
-       6. CANVAS FALLBACK
-       Si el video falla (CORS, red, formato no soportado),
-       se activa automáticamente una animación procedural
-       que responde al progreso del scroll.
-    ════════════════════════════════════════════════════ */
-    const canvasEl = document.getElementById('vs-canvas');
-    let canvasProgress = 0;
-
-    videoEl.addEventListener('error', () => {
-      videoEl.style.display  = 'none';
-      canvasEl.style.display = 'block';
-      startCanvas();
-    });
-
-    function startCanvas() {
-      const ctx = canvasEl.getContext('2d');
-
-      function resize() {
-        canvasEl.width  = canvasEl.offsetWidth;
-        canvasEl.height = canvasEl.offsetHeight;
-      }
-      resize();
-      window.addEventListener('resize', resize);
-
-      // Generamos estrellas aleatorias una sola vez
-      const STARS = Array.from({ length: 250 }, () => ({
-        x: Math.random(), y: Math.random(),
-        r: Math.random() * 1.3 + 0.3,
-        a: Math.random() * 0.8 + 0.2,
-      }));
-
-      // Actualizamos canvasProgress desde el ScrollTrigger existente
-      const st = ScrollTrigger.getAll().find(s => s.vars.trigger === '#video-scroll');
-      if (st) {
-        const orig = st.vars.onUpdate.bind(st);
-        st.vars.onUpdate = function(self) {
-          orig(self);
-          canvasProgress = self.progress;
-        };
-      }
-
-      function draw() {
-        const W = canvasEl.width, H = canvasEl.height;
-        ctx.clearRect(0, 0, W, H);
-
-        // Fondo espacial degradado
-        const bg = ctx.createRadialGradient(W*.5, H*.4, 0, W*.5, H*.5, Math.max(W,H)*.8);
-        bg.addColorStop(0,   '#0e2040');
-        bg.addColorStop(.5,  '#060d1a');
-        bg.addColorStop(1,   '#020508');
-        ctx.fillStyle = bg;
-        ctx.fillRect(0, 0, W, H);
-
-        // Estrellas
-        STARS.forEach(s => {
-          ctx.beginPath();
-          ctx.arc(s.x * W, s.y * H, s.r, 0, Math.PI * 2);
-          ctx.fillStyle = `rgba(255,255,255,${s.a * (.3 + canvasProgress * .7)})`;
-          ctx.fill();
-        });
-
-        // Tierra procedural
-        const ex = W * .5, ey = H * .5;
-        const er = Math.min(W, H) * (.22 + canvasProgress * .12);
-        const hue = 195 + canvasProgress * 30;
-
-        // Halo / atmósfera
-        const halo = ctx.createRadialGradient(ex, ey, er * .9, ex, ey, er * 1.4);
-        halo.addColorStop(0,   `hsla(${hue}, 80%, 50%, .15)`);
-        halo.addColorStop(1,   `hsla(${hue}, 80%, 50%, 0)`);
-        ctx.beginPath();
-        ctx.arc(ex, ey, er * 1.4, 0, Math.PI * 2);
-        ctx.fillStyle = halo;
-        ctx.fill();
-
-        // Cuerpo del planeta
-        const grad = ctx.createRadialGradient(ex - er*.3, ey - er*.3, 0, ex, ey, er);
-        grad.addColorStop(0,   `hsla(${hue+20}, 65%, 60%, 1)`);
-        grad.addColorStop(.35, `hsla(${hue}, 55%, 30%, 1)`);
-        grad.addColorStop(.7,  `hsla(150, 50%, 20%, 1)`);
-        grad.addColorStop(1,   `hsla(${hue-30}, 60%, 8%, 1)`);
-        ctx.beginPath();
-        ctx.arc(ex, ey, er, 0, Math.PI * 2);
-        ctx.fillStyle = grad;
-        ctx.shadowColor = `hsla(${hue}, 90%, 70%, .5)`;
-        ctx.shadowBlur  = er * .6;
-        ctx.fill();
-        ctx.shadowBlur = 0;
-
-        // Reflejo de luz
-        const shine = ctx.createRadialGradient(ex - er*.35, ey - er*.35, 0, ex - er*.25, ey - er*.25, er*.5);
-        shine.addColorStop(0, 'rgba(255,255,255,.18)');
-        shine.addColorStop(1, 'rgba(255,255,255,0)');
-        ctx.beginPath();
-        ctx.arc(ex, ey, er, 0, Math.PI * 2);
-        ctx.fillStyle = shine;
-        ctx.fill();
-
-        requestAnimationFrame(draw);
-      }
-
-      requestAnimationFrame(draw);
-    }
-
-    /* ════════════════════════════════════════════════════
-       7. REVEAL ON SCROLL — Intersection Observer
-       Anima los elementos .reveal al entrar al viewport.
-       Más eficiente que un listener de scroll puro.
+       6. REVEAL ON SCROLL — Intersection Observer
     ════════════════════════════════════════════════════ */
     const revealObs = new IntersectionObserver(entries => {
       entries.forEach(entry => {
         if (entry.isIntersecting) {
           entry.target.classList.add('visible');
-          revealObs.unobserve(entry.target); // cleanup tras revelar
+          revealObs.unobserve(entry.target);
         }
       });
     }, { threshold: 0.12 });
